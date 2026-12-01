@@ -1,0 +1,258 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>3D Violin</title>
+<style>
+  html, body { height: 100%; margin: 0; }
+  body { background: radial-gradient(ellipse at 50% 40%, #3a2a20 0%, #17100c 70%, #0d0806 100%); font-family: Georgia, "Times New Roman", serif; color: #e9d9c4; overflow: hidden; }
+  canvas { position: fixed; inset: 0; display: block; width: 100%; height: 100%; touch-action: none; cursor: grab; }
+  canvas:active { cursor: grabbing; }
+  #ui { position: fixed; left: 0; right: 0; bottom: calc(env(safe-area-inset-bottom, 0px) + 18px); display: flex; gap: 14px; justify-content: center; align-items: center; font-size: 14px; letter-spacing: .04em; opacity: .85; pointer-events: none; }
+  #ui button { pointer-events: auto; background: rgba(233,217,196,.1); color: inherit; border: 1px solid rgba(233,217,196,.35); border-radius: 999px; padding: 6px 16px; font: inherit; cursor: pointer; }
+  #ui button:hover { background: rgba(233,217,196,.2); }
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<div id="ui"><span>Drag to rotate · scroll to zoom</span><button id="pause">Pause</button></div>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
+<script>
+const T = THREE;
+
+// ---- Configuration ----
+// The spin axis runs through these two points (violin coordinates, cm; Y is the long axis)
+const topOfScroll = new T.Vector3(0, 37.8, 2.7);
+const bottomStand = new T.Vector3(0, -18.5, 0);
+const edgeMargin = 0.10;                          // both points sit this fraction in from the top/bottom of a square view
+const keyLightPos = new T.Vector3(50, 55, 30);    // +x = right, +y = up, +z = toward the viewer (lower z = leaning back)
+// -----------------------
+const canvas = document.getElementById('c');
+const renderer = new T.WebGLRenderer({ canvas, antialias: true, alpha: true });
+renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
+renderer.outputEncoding = T.sRGBEncoding;
+renderer.shadowMap.enabled = true;
+renderer.shadowMap.type = T.PCFSoftShadowMap;
+const scene = new T.Scene();
+const camera = new T.PerspectiveCamera(35, 1, 1, 500);
+let dist = 118;
+
+scene.add(new T.HemisphereLight(0xfff2e0, 0x30201a, 0.75));
+const key = new T.DirectionalLight(0xffe6c8, 1.1); key.position.copy(keyLightPos); scene.add(key);
+key.castShadow = true;
+key.shadow.mapSize.set(2048, 2048);
+Object.assign(key.shadow.camera, { left: -50, right: 50, top: 50, bottom: -50, near: 10, far: 250 });
+key.shadow.bias = -0.0005; key.shadow.normalBias = 0.04;
+const rim = new T.DirectionalLight(0x8fb0ff, 0.45); rim.position.set(-40, 10, -40); scene.add(rim);
+
+// Materials
+// Procedural wood grain + f-hole cutout mask, both drawn on canvases (UV = plate x/y)
+const W = 1024, H = 1728;
+const px = x => (x + 11) / 22 * W, py = y => (1 - (y + 18.5) / 37) * H;
+const rnd = n => { const s = Math.sin(n * 12.9898) * 43758.5453; return s - Math.floor(s); };
+const n1 = x => { const i = Math.floor(x), f = x - i, u = f * f * (3 - 2 * f); return rnd(i) * (1 - u) + rnd(i + 1) * u; };
+function fHoles(ctx, grow, color) {
+  ctx.fillStyle = color;
+  [1, -1].forEach(s => {
+    for (let i = 0; i <= 240; i++) {
+      const t = i / 240, y = 2 - 8 * t, x = s * (3.7 - 0.5 * Math.sin(t * Math.PI * 2));
+      const r = 0.12 + 0.22 * Math.pow(Math.abs(2 * t - 1), 5) + grow;
+      ctx.beginPath(); ctx.arc(px(x), py(y), r * W / 22, 0, 6.2832); ctx.fill();
+    }
+  });
+}
+function grain(kind) {
+  const c = document.createElement('canvas'); c.width = W; c.height = H;
+  const ctx = c.getContext('2d'), im = ctx.createImageData(W, H), d = im.data;
+  const base = kind === 'top' ? [196, 108, 50] : [176, 86, 32];
+  for (let y = 0; y < H; y++) for (let x = 0; x < W; x++) {
+    let v;
+    if (kind === 'top') { // spruce: tight, straight growth rings along the length
+      const r = x * 0.2 + 4 * n1(y * 0.003 + x * 0.001), ring = r - Math.floor(r);
+      v = 1 - 0.32 * Math.pow(ring, 5) + 0.06 * (n1(x * 0.9 + y * 0.05) - 0.5);
+    } else { // maple: wavy cross-bands (flame) plus fine grain
+      v = 0.8 + 0.14 * Math.sin(y * 0.085 + 9 * n1(x * 0.012)) + 0.08 * (n1(x * 0.5 + y * 0.01) - 0.5);
+    }
+    const k = (y * W + x) * 4;
+    d[k] = base[0] * v; d[k + 1] = base[1] * v; d[k + 2] = base[2] * v; d[k + 3] = 255;
+  }
+  ctx.putImageData(im, 0, 0);
+  if (kind === 'top') fHoles(ctx, 0.06, '#1a0d08'); // dark edge around the holes
+  const tex = new T.CanvasTexture(c);
+  tex.encoding = T.sRGBEncoding; tex.anisotropy = renderer.capabilities.getMaxAnisotropy();
+  return tex;
+}
+const mc = document.createElement('canvas'); mc.width = W; mc.height = H;
+const mx = mc.getContext('2d'); mx.fillStyle = '#fff'; mx.fillRect(0, 0, W, H); fHoles(mx, 0, '#000');
+const topMat = new T.MeshStandardMaterial({ map: grain('top'), alphaMap: new T.CanvasTexture(mc), alphaTest: 0.5, roughness: 0.38, metalness: 0.05 });
+const backMat = new T.MeshStandardMaterial({ map: grain('back'), roughness: 0.38, metalness: 0.05 });
+const ribMat  = new T.MeshStandardMaterial({ color: 0x8c3412, roughness: 0.45 });
+const ebony   = new T.MeshStandardMaterial({ color: 0x1b1411, roughness: 0.4, metalness: 0.2 });
+const maple   = new T.MeshStandardMaterial({ color: 0xc98a4b, roughness: 0.5 });
+const metal   = new T.MeshStandardMaterial({ color: 0xd2d2c8, roughness: 0.3, metalness: 0.9 });
+
+// Body outline (CCW), long axis = Y
+const half = [[0,17.75],[3.5,17.1],[6.3,15.2],[8.0,12.2],[8.3,9],[7.0,6],[5.8,4],[5.4,2],[5.9,0],[8.0,-3],[9.6,-6.5],[10.2,-10],[9.2,-14],[5.8,-16.9],[0,-17.75]];
+const L = [[0, 17.75]];
+for (let i = 1; i < half.length - 1; i++) L.push([-half[i][0], half[i][1]]);
+L.push([0, -17.75]);
+for (let i = half.length - 2; i >= 1; i--) L.push([half[i][0], half[i][1]]);
+const N = 200;
+const ol = new T.CatmullRomCurve3(L.map(p => new T.Vector3(p[0], p[1], 0)), true, 'centripetal').getSpacedPoints(N).slice(0, N);
+const arch = (x, y) => 1.15 * Math.pow(Math.max(0, 1 - (x / 10.8) ** 2), 0.9) * Math.pow(Math.max(0, 1 - (y / 18.2) ** 2), 0.9);
+
+const violin = new T.Group();
+
+function plate(sign, R = 26) {
+  const pos = [], idx = [];
+  for (let k = 0; k <= R; k++) { const t = k / R; for (let i = 0; i < N; i++) { const x = ol[i].x * t, y = ol[i].y * t; pos.push(x, y, sign * (1.7 + arch(x, y))); } }
+  for (let k = 0; k < R; k++) for (let i = 0; i < N; i++) {
+    const j = (i + 1) % N, a = k * N + i, b = k * N + j, c = (k + 1) * N + i, d = (k + 1) * N + j;
+    if (sign > 0) idx.push(a, c, b, b, c, d); else idx.push(a, b, c, b, d, c);
+  }
+  const g = new T.BufferGeometry();
+  g.setAttribute('position', new T.Float32BufferAttribute(pos, 3));
+  const uv = []; for (let q = 0; q < pos.length; q += 3) uv.push((pos[q] + 11) / 22, (pos[q + 1] + 18.5) / 37);
+  g.setAttribute('uv', new T.Float32BufferAttribute(uv, 2));
+  g.setIndex(idx); g.computeVertexNormals();
+  return new T.Mesh(g, sign > 0 ? topMat : backMat);
+}
+const topP = plate(1), backP = plate(-1);
+violin.add(topP, backP);
+// Near-black interior: the inner faces of the back plate and ribs, seen through the f-holes
+const innerMat = new T.MeshBasicMaterial({ color: 0x050403, side: T.BackSide });
+violin.add(new T.Mesh(backP.geometry, innerMat));
+
+// Ribs
+{
+  const rp = [], ri = [];
+  for (let i = 0; i < N; i++) { const z = 1.7 + arch(ol[i].x, ol[i].y); rp.push(ol[i].x, ol[i].y, z, ol[i].x, ol[i].y, -z); }
+  for (let i = 0; i < N; i++) { const j = (i + 1) % N, a = 2*i, b = 2*i+1, c = 2*j, d = 2*j+1; ri.push(a, b, c, b, d, c); }
+  const g = new T.BufferGeometry();
+  g.setAttribute('position', new T.Float32BufferAttribute(rp, 3)); g.setIndex(ri); g.computeVertexNormals();
+  violin.add(new T.Mesh(g, ribMat), new T.Mesh(g, innerMat));
+}
+
+// Purfling
+[1, -1].forEach(s => {
+  const pts = ol.map(p => new T.Vector3(p.x * 0.94, p.y * 0.94, s * (1.7 + arch(p.x * 0.94, p.y * 0.94) + 0.02)));
+  violin.add(new T.LineLoop(new T.BufferGeometry().setFromPoints(pts), new T.LineBasicMaterial({ color: 0x1a0d08 })));
+});
+
+// F-holes are cut out of the top plate by the alphaMap above
+
+// Neck, fingerboard, nut
+const neck = new T.Mesh(new T.BoxGeometry(2.3, 19, 1.6), maple); neck.position.set(0, 20.5, 2.6); violin.add(neck);
+{
+  const s = new T.Shape(); s.moveTo(-1.2, 30); s.lineTo(1.2, 30); s.lineTo(2.1, 13); s.lineTo(-2.1, 13); s.closePath();
+  const fb = new T.Mesh(new T.ExtrudeGeometry(s, { depth: 0.6, bevelEnabled: false }), ebony); fb.position.z = 3.4; violin.add(fb);
+}
+const nut = new T.Mesh(new T.BoxGeometry(2.5, 0.35, 0.5), ebony); nut.position.set(0, 30.1, 4.1); violin.add(nut);
+
+// Pegbox, scroll, pegs
+const pegbox = new T.Mesh(new T.BoxGeometry(2.4, 4.5, 2.4), maple); pegbox.position.set(0, 32.15, 2.7); violin.add(pegbox);
+const disc = new T.Mesh(new T.CylinderGeometry(1.9, 1.9, 2.4, 40), maple); disc.rotation.z = Math.PI / 2; disc.position.set(0, 35.9, 2.7); violin.add(disc);
+[1, -1].forEach(s => {
+  const pts = [];
+  for (let i = 0; i <= 90; i++) { const th = i / 90 * 3 * Math.PI, r = 1.75 - 0.7 * th / (3 * Math.PI); pts.push(new T.Vector3(s * 1.22, 35.9 + r * Math.cos(th), 2.7 + r * Math.sin(th))); }
+  violin.add(new T.Mesh(new T.TubeGeometry(new T.CatmullRomCurve3(pts), 120, 0.08, 6), new T.MeshStandardMaterial({ color: 0x6b3a18, roughness: 0.6 })));
+});
+function rod(a, b, r, m, seg = 8) {
+  const d = new T.Vector3().subVectors(b, a);
+  const me = new T.Mesh(new T.CylinderGeometry(r, r, d.length(), seg), m);
+  me.position.copy(a).addScaledVector(d, 0.5);
+  me.quaternion.setFromUnitVectors(new T.Vector3(0, 1, 0), d.normalize());
+  return me;
+}
+[30.7, 31.7, 32.7, 33.7].forEach((y, i) => {
+  const s = [-1, 1, -1, 1][i];
+  violin.add(rod(new T.Vector3(-2.1, y, 2.7), new T.Vector3(2.1, y, 2.7), 0.3, ebony));
+  const h = new T.Mesh(new T.CylinderGeometry(0.75, 0.75, 1.3, 20), ebony); h.rotation.z = Math.PI / 2; h.position.set(s * 2.7, y, 2.7); violin.add(h);
+});
+
+// Bridge
+{
+  const s = new T.Shape();
+  s.moveTo(-2.1, 0); s.lineTo(-1.4, 0); s.lineTo(-1.2, 0.5); s.lineTo(1.2, 0.5); s.lineTo(1.4, 0); s.lineTo(2.1, 0);
+  s.lineTo(1.8, 1.2); s.lineTo(1.7, 3.2); s.lineTo(0.8, 3.4); s.lineTo(-0.8, 3.4); s.lineTo(-1.7, 3.2); s.lineTo(-1.8, 1.2); s.closePath();
+  const h = new T.Path(); h.absarc(0, 1.9, 0.7, 0, Math.PI * 2, true); s.holes.push(h);
+  const b = new T.Mesh(new T.ExtrudeGeometry(s, { depth: 0.15, bevelEnabled: false }), maple);
+  b.rotation.x = Math.PI / 2; b.position.set(0, -2.4, 2.75); violin.add(b);
+}
+
+// Tailpiece, chinrest, endpin
+{
+  const s = new T.Shape(); s.moveTo(-1.5, -8.5); s.lineTo(1.5, -8.5); s.lineTo(1.0, -16); s.lineTo(0, -16.6); s.lineTo(-1.0, -16); s.closePath();
+  const tp = new T.Mesh(new T.ExtrudeGeometry(s, { depth: 0.5, bevelEnabled: true, bevelSize: 0.15, bevelThickness: 0.15, bevelSegments: 2 }), ebony);
+  tp.rotation.x = 0.08; tp.position.z = 3.3; violin.add(tp);
+  const e = new T.Shape(); e.absellipse(0, 0, 3.8, 3, 0, Math.PI * 2, false, 0);
+  const cr = new T.Mesh(new T.ExtrudeGeometry(e, { depth: 1.0, bevelEnabled: true, bevelSize: 0.4, bevelThickness: 0.4, bevelSegments: 4, curveSegments: 40 }), ebony);
+  cr.position.set(-5.8, -12, 2.1); violin.add(cr);
+  const pin = new T.Mesh(new T.CylinderGeometry(0.4, 0.4, 1.2, 14), ebony); pin.position.set(0, -17.9, 0); violin.add(pin);
+}
+
+// Strings
+{
+  const xn = [-0.9, -0.3, 0.3, 0.9], xb = [-1.5, -0.5, 0.5, 1.5];
+  const cols = [0xd8d8d0, 0xd8d8d0, 0xd8d8d0, 0xe0c060];
+  xn.forEach((x, i) => {
+    const m = new T.MeshStandardMaterial({ color: cols[i], metalness: 0.9, roughness: 0.25 });
+    violin.add(rod(new T.Vector3(x, 30, 4.2), new T.Vector3(xb[i], -2.4, 6.0), 0.055, m, 6));
+    violin.add(rod(new T.Vector3(xb[i], -2.4, 6.0), new T.Vector3(xb[i] * 0.5, -9.2, 3.1), 0.055, m, 6));
+  });
+}
+
+// Pivot setup
+// Spin axis = line from the endpin (bottom) to the top of the scroll, kept at screen center
+const axisA = bottomStand, axisB = topOfScroll;
+const axisDir = axisB.clone().sub(axisA).normalize();
+const axisMid = axisA.clone().add(axisB).multiplyScalar(0.5); // midpoint of the axis, kept at screen center
+violin.position.copy(axisMid).negate();
+const align = new T.Group(); align.add(violin);
+align.quaternion.setFromUnitVectors(axisDir, new T.Vector3(0, 1, 0));
+const spin = new T.Group(); spin.add(align);
+const tilt = new T.Group(); tilt.add(spin); tilt.rotation.set(0.2, 0, -0.3);
+// Camera distance so the two axis end points (endpin, scroll top) sit ~10% in from the bottom and top of a square view
+{
+  const k = (1 - 2 * edgeMargin) * Math.tan(T.MathUtils.degToRad(camera.fov / 2));
+  const pe = new T.Vector3(0, axisB.distanceTo(axisA) / 2, 0).applyEuler(tilt.rotation);
+  dist = (pe.y + Math.sqrt(pe.y * pe.y + 4 * k * k * pe.z * pe.z)) / (2 * k);
+}
+violin.traverse(o => { if (o.isMesh) { o.castShadow = true; o.receiveShadow = true; } });
+scene.add(tilt);
+
+// Interaction
+let dragging = false, lx = 0, ly = 0, paused = false;
+canvas.addEventListener('pointerdown', e => { dragging = true; lx = e.clientX; ly = e.clientY; canvas.setPointerCapture(e.pointerId); });
+canvas.addEventListener('pointermove', e => {
+  if (!dragging) return;
+  spin.rotation.y += (e.clientX - lx) * 0.01;
+  tilt.rotation.x = Math.max(-0.9, Math.min(0.9, tilt.rotation.x + (e.clientY - ly) * 0.005));
+  lx = e.clientX; ly = e.clientY;
+});
+const end = () => dragging = false;
+canvas.addEventListener('pointerup', end); canvas.addEventListener('pointercancel', end);
+canvas.addEventListener('wheel', e => { e.preventDefault(); dist = Math.max(55, Math.min(180, dist * (1 + e.deltaY * 0.001))); }, { passive: false });
+const pb = document.getElementById('pause');
+pb.onclick = () => { paused = !paused; pb.textContent = paused ? 'Rotate' : 'Pause'; };
+
+function resize() {
+  const w = innerWidth, h = innerHeight;
+  renderer.setSize(w, h, false);
+  camera.aspect = w / h; camera.updateProjectionMatrix();
+}
+addEventListener('resize', resize); resize();
+
+let last = performance.now();
+(function loop(now) {
+  const dt = Math.min(0.05, (now - last) / 1000); last = now;
+  if (!dragging && !paused) spin.rotation.y += dt * 0.6;
+  const portraitBoost = camera.aspect < 0.8 ? 1.15 : 1;
+  camera.position.set(0, 0, dist * portraitBoost); camera.lookAt(0, 0, 0);
+  renderer.render(scene, camera);
+  requestAnimationFrame(loop);
+})(last);
+</script>
+</body>
+</html>
